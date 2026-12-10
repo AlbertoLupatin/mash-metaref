@@ -11,6 +11,11 @@
 #include "ThreadPool.h"
 #include "sketchParameterSetup.h"
 #include <math.h>
+#include <algorithm>
+#include <cstdlib>
+#include <cstdio>
+#include <string>
+#include <vector>
 
 #ifdef USE_BOOST
     #include <boost/math/distributions/binomial.hpp>
@@ -22,6 +27,108 @@
 using namespace::std;
 
 namespace mash {
+
+// ---------------------------------------------------------------------------------------------
+// Inverted-index evaluation of `mash dist` (MetaRef patch, 2026-10).
+//
+// compareSketches() walks the two sorted hash lists in a merge and counts, among the first
+// `sketchSize` elements of their union, the hashes the two lists share ("common"), and sets
+// denom = min(sketchSize, |A u B|). Everything mash prints is a function of (common, denom) and
+// the two genome lengths only.
+//
+// For a shared hash h at position a in the query list and b in the reference list, its position
+// in the sorted union is a + b - (number of shared hashes below h). The merge counts h iff that
+// position is < sketchSize. So scanning the query's hashes in increasing order and looking each
+// one up in an index of the reference sketches gives, for every reference at once, exactly the
+// merge's `common`, and |A n B| gives denom. Pairs that share no hash (the vast majority against
+// a whole catalogue of centroids) cost nothing at all instead of a 10,000-step merge.
+//
+// The per-pair tail (distance, p-value, pass flags) is the original code, unchanged, in
+// finishCompare(); output order and formatting are untouched. Set MASH_DIST_NO_INDEX=1 to force
+// the original pairwise merge.
+// ---------------------------------------------------------------------------------------------
+
+struct RefHashIndex
+{
+    uint64_t mask = 0;
+    std::vector<uint64_t> keys;     // slot -> hash
+    std::vector<uint32_t> offsets;  // slot -> first posting
+    std::vector<uint32_t> counts;   // slot -> number of postings (0 = empty slot)
+    std::vector<uint32_t> postRef;  // posting -> reference index
+    std::vector<uint32_t> postPos;  // posting -> position of the hash in that reference's sorted list
+    std::vector<uint32_t> refSizes; // reference index -> number of hashes
+};
+
+static const RefHashIndex * g_refIndex = 0;
+static bool g_tableText = false;
+
+static inline uint64_t hashAsU64(const HashList & list, int index, bool use64)
+{
+    hash_u h = list.at(index);
+    return use64 ? h.hash64 : (uint64_t)h.hash32;
+}
+
+static RefHashIndex * buildRefHashIndex(const Sketch & sketchRef, bool use64)
+{
+    struct Entry { uint64_t hash; uint32_t ref; uint32_t pos; };
+    std::vector<Entry> entries;
+    uint64_t total = 0;
+    for ( uint64_t r = 0; r < sketchRef.getReferenceCount(); r++ )
+    {
+        total += sketchRef.getReference(r).hashesSorted.size();
+    }
+    if ( total >= 0xffffffffULL ) return 0;
+    entries.reserve(total);
+
+    RefHashIndex * index = new RefHashIndex();
+    index->refSizes.resize(sketchRef.getReferenceCount());
+    for ( uint64_t r = 0; r < sketchRef.getReferenceCount(); r++ )
+    {
+        const HashList & hl = sketchRef.getReference(r).hashesSorted;
+        index->refSizes[r] = hl.size();
+        for ( int p = 0; p < hl.size(); p++ )
+        {
+            entries.push_back({hashAsU64(hl, p, use64), (uint32_t)r, (uint32_t)p});
+        }
+    }
+    std::sort(entries.begin(), entries.end(), [](const Entry & x, const Entry & y)
+    {
+        return x.hash < y.hash || (x.hash == y.hash && x.ref < y.ref);
+    });
+
+    uint64_t unique = 0;
+    for ( uint64_t e = 0; e < entries.size(); e++ )
+    {
+        if ( e == 0 || entries[e].hash != entries[e - 1].hash ) unique++;
+    }
+    uint64_t cap = 1;
+    while ( cap < 2 * unique + 1 ) cap <<= 1;
+    index->mask = cap - 1;
+    index->keys.assign(cap, 0);
+    index->offsets.assign(cap, 0);
+    index->counts.assign(cap, 0);
+    index->postRef.resize(entries.size());
+    index->postPos.resize(entries.size());
+
+    uint64_t e = 0;
+    while ( e < entries.size() )
+    {
+        uint64_t f = e;
+        while ( f < entries.size() && entries[f].hash == entries[e].hash ) f++;
+        uint64_t slot = entries[e].hash & index->mask;
+        while ( index->counts[slot] != 0 ) slot = (slot + 1) & index->mask;
+        index->keys[slot] = entries[e].hash;
+        index->offsets[slot] = e;
+        index->counts[slot] = f - e;
+        for ( uint64_t g = e; g < f; g++ )
+        {
+            index->postRef[g] = entries[g].ref;
+            index->postPos[g] = entries[g].pos;
+        }
+        e = f;
+    }
+    return index;
+}
 
 CommandDistance::CommandDistance()
 : Command()
@@ -207,6 +314,47 @@ int CommandDistance::run() const
         pairsPerThread = maxPairsPerThread;
     }
     
+    RefHashIndex * refIndex = 0;
+    
+    if ( getenv("MASH_DIST_NO_INDEX") == 0 && sketchRef.getReferenceCount() > 0 && sketchRef.getReferenceCount() < 0xffffffffULL )
+    {
+        // Both lists are compared as one width in compareSketches (the reference's); only index
+        // when every sketch agrees on it, otherwise keep the original path.
+        bool use64 = sketchRef.getReference(0).hashesSorted.get64();
+        bool uniform = true;
+        
+        for ( uint64_t r = 0; r < sketchRef.getReferenceCount() && uniform; r++ )
+        {
+            uniform = sketchRef.getReference(r).hashesSorted.get64() == use64;
+        }
+        
+        for ( uint64_t q = 0; q < sketchQuery.getReferenceCount() && uniform; q++ )
+        {
+            uniform = sketchQuery.getReference(q).hashesSorted.get64() == use64;
+        }
+        
+        if ( uniform )
+        {
+            refIndex = buildRefHashIndex(sketchRef, use64);
+        }
+    }
+    
+    if ( refIndex != 0 )
+    {
+        // Whole query rows per work unit, so each row's index scan is done once. Output order is
+        // fixed by the submission order below, not by the chunk size.
+        uint64_t rows = pairsPerThread / sketchRef.getReferenceCount();
+        
+        if ( rows == 0 )
+        {
+            rows = 1;
+        }
+        
+        pairsPerThread = rows * sketchRef.getReferenceCount();
+        g_refIndex = refIndex;
+        g_tableText = table;
+    }
+    
     uint64_t iFloor = pairsPerThread / sketchRef.getReferenceCount();
     uint64_t iMod = pairsPerThread % sketchRef.getReferenceCount();
     
@@ -241,13 +389,75 @@ int CommandDistance::run() const
     	warnKmerSize(parameters, *this, lengthMax, lengthMaxName, randomChance, kMin, warningCount);
     }
     
+    g_refIndex = 0;
+    g_tableText = false;
+    delete refIndex;
+    
     return 0;
+}
+
+// `cout << double` with the stream's default state (mash never changes precision, floatfield or
+// locale) is specified as printf "%.6g" in the C locale, i.e. "%g". Table cells are written through
+// a buffer with exactly that conversion; the common value 1 (no shared hash) skips snprintf.
+static inline void appendTableDistance(std::string & line, double distance)
+{
+    if ( distance == 1. )
+    {
+        line += '1';
+        return;
+    }
+    
+    char buffer[32];
+    int n = snprintf(buffer, sizeof(buffer), "%g", distance);
+    line.append(buffer, n);
 }
 
 void CommandDistance::writeOutput(CompareOutput * output, bool table, bool comment) const
 {
     uint64_t i = output->indexQuery;
     uint64_t j = output->indexRef;
+    
+    if ( output->hasText )
+    {
+        cout.write(output->text.data(), output->text.size());
+        delete output;
+        return;
+    }
+    
+    if ( table && getenv("MASH_DIST_NO_INDEX") == 0 )
+    {
+        std::string line;
+        
+        for ( uint64_t k = 0; k < output->pairCount && i < output->sketchQuery.getReferenceCount(); k++ )
+        {
+            const CompareOutput::PairOutput * pair = &output->pairs[k];
+            
+            if ( j == 0 )
+            {
+                line += output->sketchQuery.getReference(i).name;
+            }
+            
+            line += '\t';
+            
+            if ( pair->pass )
+            {
+                appendTableDistance(line, pair->distance);
+            }
+            
+            j++;
+            
+            if ( j == output->sketchRef.getReferenceCount() )
+            {
+                line += '\n';
+                j = 0;
+                i++;
+            }
+        }
+        
+        cout.write(line.data(), line.size());
+        delete output;
+        return;
+    }
     
     for ( uint64_t k = 0; k < output->pairCount && i < output->sketchQuery.getReferenceCount(); k++ )
     {
@@ -317,6 +527,104 @@ CommandDistance::CompareOutput * compare(CommandDistance::CompareInput * input)
     uint64_t i = input->indexQuery;
     uint64_t j = input->indexRef;
     
+    const RefHashIndex * index = g_refIndex;
+    uint64_t refCount = sketchRef.getReferenceCount();
+    
+    if ( index != 0 && j == 0 && input->pairCount % refCount == 0 )
+    {
+        std::vector<uint32_t> common(refCount);
+        std::vector<uint32_t> shared(refCount);
+        uint64_t k = 0;
+        
+        for ( uint64_t row = 0; row < input->pairCount / refCount && i < sketchQuery.getReferenceCount(); row++, i++ )
+        {
+            const Sketch::Reference & refQry = sketchQuery.getReference(i);
+            const HashList & hl = refQry.hashesSorted;
+            bool use64 = hl.get64();
+            std::fill(common.begin(), common.end(), 0);
+            std::fill(shared.begin(), shared.end(), 0);
+            
+            for ( int a = 0; a < hl.size(); a++ )
+            {
+                uint64_t h = hashAsU64(hl, a, use64);
+                uint64_t slot = h & index->mask;
+                
+                while ( index->counts[slot] != 0 && index->keys[slot] != h )
+                {
+                    slot = (slot + 1) & index->mask;
+                }
+                
+                uint32_t n = index->counts[slot];
+                
+                if ( n == 0 )
+                {
+                    continue;
+                }
+                
+                uint32_t off = index->offsets[slot];
+                
+                for ( uint32_t e = off; e < off + n; e++ )
+                {
+                    uint32_t r = index->postRef[e];
+                    // position of h in the sorted union of the two lists
+                    uint64_t unionPos = (uint64_t)a + index->postPos[e] - shared[r];
+                    
+                    if ( unionPos < sketchSize )
+                    {
+                        common[r]++;
+                    }
+                    
+                    shared[r]++;
+                }
+            }
+            
+            for ( uint64_t r = 0; r < refCount; r++, k++ )
+            {
+                uint64_t unionSize = (uint64_t)hl.size() + index->refSizes[r] - shared[r];
+                uint64_t denom = unionSize < sketchSize ? unionSize : sketchSize;
+                finishCompare(&output->pairs[k], common[r], denom, sketchRef.getReference(r).length, refQry.length, sketchRef.getKmerSize(), sketchRef.getKmerSpace(), input->maxDistance, input->maxPValue);
+            }
+        }
+        
+        if ( g_tableText )
+        {
+            // Same bytes writeOutput's table branch would produce for these whole rows.
+            std::string & line = output->text;
+            uint64_t row = input->indexQuery;
+            uint64_t col = 0;
+            
+            for ( uint64_t kk = 0; kk < k; kk++ )
+            {
+                const CommandDistance::CompareOutput::PairOutput * pair = &output->pairs[kk];
+                
+                if ( col == 0 )
+                {
+                    line += sketchQuery.getReference(row).name;
+                }
+                
+                line += '\t';
+                
+                if ( pair->pass )
+                {
+                    appendTableDistance(line, pair->distance);
+                }
+                
+                col++;
+                
+                if ( col == refCount )
+                {
+                    line += '\n';
+                    col = 0;
+                    row++;
+                }
+            }
+            
+            output->hasText = true;
+        }
+        
+        return output;
+    }
+    
     for ( uint64_t k = 0; k < input->pairCount && i < sketchQuery.getReferenceCount(); k++ )
     {
         compareSketches(&output->pairs[k], sketchRef.getReference(j), sketchQuery.getReference(i), sketchSize, sketchRef.getKmerSize(), sketchRef.getKmerSpace(), input->maxDistance, input->maxPValue);
@@ -384,6 +692,13 @@ void compareSketches(CommandDistance::CompareOutput::PairOutput * output, const 
         }
     }
     
+    finishCompare(output, common, denom, refRef.length, refQry.length, kmerSize, kmerSpace, maxDistance, maxPValue);
+}
+
+void finishCompare(CommandDistance::CompareOutput::PairOutput * output, uint64_t common, uint64_t denom, uint64_t lengthRef, uint64_t lengthQuery, int kmerSize, double kmerSpace, double maxDistance, double maxPValue)
+{
+    output->pass = false;
+    
     double distance;
     double jaccard = double(common) / denom;
     
@@ -414,7 +729,7 @@ void compareSketches(CommandDistance::CompareOutput::PairOutput * output, const 
     output->numer = common;
     output->denom = denom;
     output->distance = distance;
-    output->pValue = pValue(common, refRef.length, refQry.length, kmerSpace, denom);
+    output->pValue = pValue(common, lengthRef, lengthQuery, kmerSpace, denom);
     
     if ( maxPValue >= 0 && output->pValue > maxPValue )
     {

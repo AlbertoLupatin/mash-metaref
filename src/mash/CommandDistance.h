@@ -9,6 +9,7 @@
 
 #include "Command.h"
 #include "Sketch.h"
+#include <string>
 
 namespace mash {
 
@@ -77,6 +78,10 @@ public:
         uint64_t pairCount;
         
         PairOutput * pairs;
+        
+        // Table rows already formatted by the worker (MetaRef patch); written verbatim if set.
+        std::string text;
+        bool hasText = false;
     };
     
     CommandDistance();
@@ -89,6 +94,7 @@ private:
 };
 
 CommandDistance::CompareOutput * compare(CommandDistance::CompareInput * input);
+void finishCompare(CommandDistance::CompareOutput::PairOutput * output, uint64_t common, uint64_t denom, uint64_t lengthRef, uint64_t lengthQuery, int kmerSize, double kmerSpace, double maxDistance, double maxPValue);
 void compareSketches(CommandDistance::CompareOutput::PairOutput * output, const Sketch::Reference & refRef, const Sketch::Reference & refQry, uint64_t sketchSize, int kmerSize, double kmerSpace, double maxDistance, double maxPValue);
 double pValue(uint64_t x, uint64_t lengthRef, uint64_t lengthQuery, double kmerSpace, uint64_t sketchSize);
 

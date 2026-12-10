@@ -5,6 +5,10 @@
 // See the LICENSE.txt file included with this software for license information.
 
 #include "Sketch.h"
+#include <atomic>
+#include <thread>
+#include <cstdlib>
+#include <iterator>
 #include <unistd.h>
 #include <zlib.h>
 #include <stdio.h>
@@ -106,7 +110,63 @@ int Sketch::initFromFiles(const vector<string> & files, const Parameters & param
 {
     parameters = parametersNew;
     
-	ThreadPool<Sketch::SketchInput, Sketch::SketchOutput> threadPool(0, parameters.parallelism);
+    // MetaRef patch: when every input is a sketch file, read their headers concurrently up front
+    // and load them on a wider (still ordered) pool. Reading one header per file on the main thread
+    // made `mash paste` of sketches scattered over NFS cost one round trip per file in series
+    // (~13 min per 10,000-sketch paste). Checks, warnings and the order of the loaded references
+    // are those of the serial loop below, which still runs unchanged on the pre-read headers.
+    bool allSketches = files.size() > 1;
+    
+    for ( int i = 0; i < files.size() && allSketches; i++ )
+    {
+        allSketches = hasSuffix(files[i], parameters.windowed ? suffixSketchWindowed : suffixSketch);
+    }
+    
+    int loadThreads = parameters.parallelism;
+    vector<Sketch> headers;
+    
+    if ( allSketches )
+    {
+        int ioThreads = 16;
+        const char * env = getenv("MASH_LOAD_THREADS");
+        
+        if ( env != 0 && atoi(env) > 0 )
+        {
+            ioThreads = atoi(env);
+        }
+        
+        if ( ioThreads > (int)files.size() )
+        {
+            ioThreads = files.size();
+        }
+        
+        if ( loadThreads < ioThreads )
+        {
+            loadThreads = ioThreads;
+        }
+        
+        headers.resize(files.size());
+        std::atomic<size_t> next(0);
+        std::vector<std::thread> readers;
+        
+        for ( int t = 0; t < ioThreads; t++ )
+        {
+            readers.emplace_back([&]()
+            {
+                for ( size_t k = next++; k < files.size(); k = next++ )
+                {
+                    headers[k].initParametersFromCapnp(files[k].c_str());
+                }
+            });
+        }
+        
+        for ( auto & r : readers )
+        {
+            r.join();
+        }
+    }
+    
+	ThreadPool<Sketch::SketchInput, Sketch::SketchOutput> threadPool(0, loadThreads);
 	
     for ( int i = 0; i < files.size(); i++ )
     {
@@ -116,8 +176,14 @@ int Sketch::initFromFiles(const vector<string> & files, const Parameters & param
         {
 			// init header to check params
 			//
-			Sketch sketchTest;
-			sketchTest.initParametersFromCapnp(files[i].c_str());
+			Sketch sketchTestLocal;
+			
+			if ( ! allSketches )
+			{
+				sketchTestLocal.initParametersFromCapnp(files[i].c_str());
+			}
+			
+			Sketch & sketchTest = allSketches ? headers[i] : sketchTestLocal;
 			
         	if ( i == 0 && ! enforceParameters )
         	{
@@ -370,8 +436,11 @@ bool Sketch::sketchFileBySequence(FILE * file, ThreadPool<Sketch::SketchInput, S
 
 void Sketch::useThreadOutput(SketchOutput * output)
 {
-	references.insert(references.end(), output->references.begin(), output->references.end());
-	positionHashesByReference.insert(positionHashesByReference.end(), output->positionHashesByReference.begin(), output->positionHashesByReference.end());
+	// Moved, not copied (MetaRef patch): the per-file outputs are deleted right below, and copying
+	// every sketch's hash vector here was a serial deep copy of everything loaded (19 GB for the
+	// MetaRef centroid pastes), done on the main thread after the parallel load.
+	references.insert(references.end(), std::make_move_iterator(output->references.begin()), std::make_move_iterator(output->references.end()));
+	positionHashesByReference.insert(positionHashesByReference.end(), std::make_move_iterator(output->positionHashesByReference.begin()), std::make_move_iterator(output->positionHashesByReference.end()));
 	delete output;
 }
 
