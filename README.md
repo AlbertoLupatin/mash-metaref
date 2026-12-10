@@ -1,24 +1,32 @@
 # Mash for MetaRef
 
-This build is based on Mash v2.3. It uses an inverted index for `mash dist`,
-loads sketch headers concurrently, and formats distance tables in worker threads.
-Set `MASH_DIST_NO_INDEX=1` to use the original pairwise comparison path.
+This version of [Mash 2.3](https://github.com/marbl/Mash/tree/v2.3) speeds up the genome sketch comparisons used by [MetaRefSGB](https://github.com/SegataLab/MetaRefSGB-code). The production source is pinned at [`metaref-v2.3`](https://github.com/AlbertoLupatin/mash-metaref/tree/metaref-v2.3).
 
-See [INSTALL.txt](INSTALL.txt) for the upstream build instructions. To use the
-MetaRef Linux build recipe in a Conda environment with GNU C and C++ compilers,
-Make, Cap'n Proto 1.0, GSL, CBLAS and zlib installed, activate the environment and run:
+## What changed
+
+- `mash dist` uses an inverted index of reference sketch hashes to avoid merging every pair of sketches. Distance and p-value calculations are unchanged.
+- Sketch headers are read concurrently, sketches are moved into memory without deep copies, and worker threads format distance tables.
+
+Set `MASH_DIST_NO_INDEX=1` to use the original pairwise comparison path. Set `MASH_LOAD_THREADS` to control how many threads read sketch headers (default 16).
+
+## Build and run
+
+The Linux build recipe expects an active Conda environment with GNU C and C++ compilers, Make, Cap’n Proto 1.0, GSL, CBLAS, and zlib. For other environments, see the [upstream build instructions](INSTALL.txt).
 
 ```sh
+git clone --branch metaref-v2.3 https://github.com/AlbertoLupatin/mash-metaref.git
+cd mash-metaref
 make -f Makefile.metaref -j 8 mash CC=cc CXX=c++
 ./mash --version
 ```
 
-The production binary rebuilt with this recipe had SHA-256
-`2d9622f9b3600dc76a593d3fa9f1b255f79d7d48cefeca6e8bdbfdc3b17e58fc`.
+```sh
+./mash sketch -o references reference1.fna reference2.fna
+./mash dist -p 8 references.msh query.fna
+```
 
-Mash is normally distributed as a dependency-free binary for Linux or OSX (see
-https://github.com/marbl/Mash/releases). This source distribution is intended
-for other operating systems or for development. Mash requires c++14 to build,
-which is available in and GCC >= 5 and XCode >= 6.
+## Documentation and citation
 
-See http://mash.readthedocs.org for more information.
+See the [Mash manual](https://mash.readthedocs.io/) for commands and output formats and [LICENSE.txt](LICENSE.txt) for licensing terms.
+
+Ondov et al. (2016). *Mash: fast genome and metagenome distance estimation using MinHash*. Genome Biology. [Paper](https://doi.org/10.1186/s13059-016-0997-x)
